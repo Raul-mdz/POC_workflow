@@ -1,0 +1,19 @@
+# Configuración de Ruff. Las reglas corresponden a las de CLAUDE.md que se pueden
+# comprobar de forma determinista. La lista es explícita (select, no extend-select)
+# para que el conjunto de reglas no cambie al actualizar Ruff.
+target-version = "py312"
+
+[lint]
+select = [
+    # Errores básicos (sintaxis, imports, nombres no definidos)
+    "E4", "E7", "E9", "F",
+    # E722 (incluida en E7): except sin tipo  -> CLAUDE.md: Manejo de errores
+    "S608",   # SQL construido con strings               -> CLAUDE.md: Seguridad
+    "S105",   # contraseña/token hardcodeado (asignación) -> CLAUDE.md: Seguridad
+    "S106",   # contraseña hardcodeada (argumento)        -> CLAUDE.md: Seguridad
+    "S107",   # contraseña hardcodeada (valor por defecto) -> CLAUDE.md: Seguridad
+    "SIM115", # open() sin context manager                -> CLAUDE.md: Recursos
+    "BLE001", # except Exception genérico                 -> CLAUDE.md: Manejo de errores
+    "S110",   # try/except/pass                           -> CLAUDE.md: Manejo de errores
+    "B006",   # argumento por defecto mutable             -> CLAUDE.md: Funciones
+]
