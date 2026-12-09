@@ -2,20 +2,24 @@ name: 🧹 JIRA Branch Cleanup
 
 on:
   schedule:
-    # Ejecutar cada 10 días a las 2:00 AM UTC
-    - cron: '0 2 */10 * *'
+    # Días 1, 11 y 21 de cada mes a las 2:00 AM UTC (intervalo estable de ~10 días)
+    - cron: '0 2 1,11,21 * *'
   workflow_dispatch:
     inputs:
       days_old:
-        description: 'Días de antigüedad para considerar obsoleta'
+        description: 'Días sin commits para considerar obsoleta una rama'
         required: false
-        default: '10'
-        type: string
+        default: 10
+        type: number
       dry_run:
         description: 'Modo dry-run (solo mostrar, no eliminar)'
         required: false
-        default: false
+        default: true
         type: boolean
+
+concurrency:
+  group: jira-branch-cleanup
+  cancel-in-progress: false
 
 jobs:
   cleanup-jira-branches:
@@ -23,174 +27,160 @@ jobs:
     permissions:
       contents: write
       pull-requests: read
-      actions: read
 
     steps:
-      - name: Checkout
+      - name: Checkout (todas las ramas)
         uses: actions/checkout@v4
-
-      - name: Configure Git
-        run: |
-          git config --global user.email "action@github.com"
-          git config --global user.name "GitHub Action"
-
-      - name: Authenticate GitHub CLI
-        run: echo "${{ secrets.GITHUB_TOKEN }}" | gh auth login --with-token
-        
-      - name: Verify GitHub CLI authentication
-        run: gh auth status
-
-      - name: Fetch all branches
-        run: git fetch --all --prune
+        with:
+          fetch-depth: 0
 
       - name: 🧹 Cleanup obsolete JIRA branches
         env:
+          GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          DAYS_OLD: ${{ inputs.days_old }}
-          DRY_RUN: ${{ inputs.dry_run }}
+          # En ejecuciones programadas no hay inputs: se usan los valores por defecto.
+          DAYS_OLD: ${{ inputs.days_old || 10 }}
+          DRY_RUN: ${{ inputs.dry_run == true }}
         run: |
-          set -e
-          LIMIT_DATE=$(date -u -d "$DAYS_OLD days ago" +%s)
-          
-          if [ "$DRY_RUN" = "true" ]; then
-            echo "🔍 MODO DRY-RUN: Solo mostrando ramas candidatas (no se eliminará nada)"
+          set -eo pipefail
+
+          if ! [[ "$DAYS_OLD" =~ ^[0-9]+$ ]] || [ "$DAYS_OLD" -lt 1 ]; then
+            echo "::error::days_old debe ser un entero >= 1 (recibido: '$DAYS_OLD')"
+            exit 1
           fi
-          echo "🧹 Analizando ramas JIRA obsoletas (sin actividad en últimos $DAYS_OLD días)"
-          echo "   Límite: $(date -u -d "$DAYS_OLD days ago" +%Y-%m-%d)"
-          echo "   Timestamp límite: $LIMIT_DATE"
-          echo "   Criterio: Eliminar ramas con último commit anterior a esta fecha"
+
+          NOW=$(date -u +%s)
+          LIMIT_DATE=$(( NOW - DAYS_OLD * 86400 ))
+          LIMIT_HUMAN=$(date -u -d "@$LIMIT_DATE" +%Y-%m-%d)
+
+          # Ramas con formato JIRA: PROYECTO-123...
+          JIRA_REGEX='^origin/[A-Z]+-[0-9]+'
+          # Ramas que nunca se eliminan (sin anclas: se añaden al usarla)
+          PROTECTED_REGEX='main|master|dev|develop|test|feature/Vuexy-4\.0\.0-starter-kit-init-template|feature/Vuexy-4\.0\.0-full-version-init-template|docs/update-readme-and-changelog'
+
+          if [ "$DRY_RUN" = "true" ]; then
+            MODE="DRY-RUN (simulación)"
+            echo "🔍 MODO DRY-RUN: solo se muestran las ramas candidatas, no se elimina nada"
+          else
+            MODE="PRODUCCIÓN"
+          fi
+          echo "🧹 Analizando ramas JIRA sin commits en los últimos $DAYS_OLD días"
+          echo "   Evento: $GITHUB_EVENT_NAME | Modo: $MODE"
+          echo "   Fecha límite: $LIMIT_HUMAN (timestamp $LIMIT_DATE)"
           echo ""
 
-          PROTECTED_REGEX='^(main|dev|master|develop|feature/Vuexy-4\.0\.0-starter-kit-init-template|feature/Vuexy-4\.0\.0-full-version-init-template|docs/update-readme-and-changelog|test)$'
+          echo "📦 Descargando PRs abiertos..."
+          PR_LIMIT=1000
+          gh pr list --state open --limit "$PR_LIMIT" --json headRefName,number > open_prs.json
+          OPEN_PR_COUNT=$(jq 'length' open_prs.json)
+          echo "   PRs abiertos: $OPEN_PR_COUNT"
+          if [ "$OPEN_PR_COUNT" -ge "$PR_LIMIT" ]; then
+            echo "::error::Se alcanzó el límite de $PR_LIMIT PRs abiertos; la lista podría estar incompleta. Abortando por seguridad."
+            exit 1
+          fi
+          echo ""
 
-          echo "📦 Descargando lista de PRs (open/closed/merged)..."
-          gh pr list --state all --json headRefName,state,number > prs.json
+          echo "🛡️ Ramas protegidas presentes (no se eliminarán):"
+          git for-each-ref --format='%(refname:short)' refs/remotes/origin/ | \
+            { grep -E "^origin/($PROTECTED_REGEX)$" || true; } | sort
+          echo ""
 
-          FOUND=0
+          mapfile -t BRANCHES < <(git for-each-ref --format='%(refname:short)' refs/remotes/origin/ | \
+            { grep -E "$JIRA_REGEX" || true; } | \
+            { grep -v -E "^origin/($PROTECTED_REGEX)$" || true; } | sort)
+
+          echo "🔍 Encontradas ${#BRANCHES[@]} ramas JIRA para analizar"
+          if [ ${#BRANCHES[@]} -eq 0 ]; then
+            echo "   Patrón buscado: $JIRA_REGEX (ej: BEP-123, ABC-456)"
+          fi
+
           DELETED=0
           KEPT=0
+          FAILED=0
+          DELETED_LIST=""
+          FAILED_LIST=""
 
-          echo "📋 REVISANDO RAMAS JIRA:"
-          echo "========================"
-          
-          # Mostrar todas las ramas remotas primero
-          echo "🔍 Todas las ramas remotas:"
-          git for-each-ref --format='%(refname:short)' refs/remotes/origin/ | sort
-          echo ""
-          
-          # Mostrar ramas JIRA encontradas
-          echo "🔍 Ramas JIRA encontradas:"
-          git for-each-ref --format='%(refname:short)' refs/remotes/origin/ | \
-            grep -E '^origin/[A-Z]+-[0-9]+' | sort
-          echo ""
-          
-          # Mostrar ramas protegidas
-          echo "🛡️ Ramas protegidas (no se eliminarán):"
-          git for-each-ref --format='%(refname:short)' refs/remotes/origin/ | \
-            grep -E "^origin/($PROTECTED_REGEX)$" | sort
-          echo ""
-          
-          # Crear array de ramas para procesar
-          BRANCHES=()
-          while IFS= read -r branch; do
-            BRANCHES+=("$branch")
-          done < <(git for-each-ref --format='%(refname:short)' refs/remotes/origin/ | \
-            grep -E '^origin/[A-Z]+-[0-9]+' | \
-            grep -v -E "^origin/($PROTECTED_REGEX)$")
-          
-          echo "🔍 Encontradas ${#BRANCHES[@]} ramas JIRA para analizar"
-          
-          if [ ${#BRANCHES[@]} -eq 0 ]; then
-            echo "⚠️ No se encontraron ramas JIRA para procesar"
-            echo "   Verifica que existan ramas con formato JIRA (ej: BEP-123, ABC-456)"
-            echo "   Patrón buscado: origin/[A-Z]+-[0-9]+"
-          fi
-          
           for branch in "${BRANCHES[@]}"; do
             BRANCH_NAME="${branch#origin/}"
             echo "::group::🧩 $BRANCH_NAME"
 
-            LAST_COMMIT_DATE=$(git log -1 --format="%cI" "$branch" || echo "unknown")
-
+            LAST_COMMIT_DATE=$(git log -1 --format="%cI" "$branch" 2>/dev/null || echo "unknown")
             if [ "$LAST_COMMIT_DATE" = "unknown" ]; then
-              echo "⚠️ No se pudo obtener la fecha de último commit para $BRANCH_NAME"
+              echo "⚠️ No se pudo obtener la fecha del último commit; se conserva"
+              KEPT=$((KEPT + 1))
               echo "::endgroup::"
               continue
             fi
 
-            LAST_COMMIT_EPOCH=$(date -d "$LAST_COMMIT_DATE" +%s)
-            PR_STATE=$(jq -r --arg b "$BRANCH_NAME" '.[] | select(.headRefName==$b) | .state' prs.json)
-            PR_NUMBER=$(jq -r --arg b "$BRANCH_NAME" '.[] | select(.headRefName==$b) | .number' prs.json)
-            
-            echo "📊 Análisis de $BRANCH_NAME:"
-            echo "   Último commit: $LAST_COMMIT_DATE"
-            echo "   Timestamp: $LAST_COMMIT_EPOCH"
-            echo "   Límite: $LIMIT_DATE"
-            echo "   Días sin actividad: $(( (LIMIT_DATE - LAST_COMMIT_EPOCH) / 86400 ))"
-            echo "   PR State: $PR_STATE"
-            echo "   PR Number: $PR_NUMBER"
+            LAST_COMMIT_EPOCH=$(date -u -d "$LAST_COMMIT_DATE" +%s)
+            DAYS_INACTIVE=$(( (NOW - LAST_COMMIT_EPOCH) / 86400 ))
+            # Puede haber más de un PR abierto con la misma rama origen (p. ej. desde forks)
+            OPEN_PRS=$(jq -r --arg b "$BRANCH_NAME" \
+              '[.[] | select(.headRefName == $b) | "#\(.number)"] | join(", ")' open_prs.json)
 
-            DELETE_BRANCH=false
+            echo "   Último commit: $LAST_COMMIT_DATE ($DAYS_INACTIVE días sin actividad)"
+            echo "   PRs abiertos: ${OPEN_PRS:-ninguno}"
 
-            if [ "$PR_STATE" = "OPEN" ]; then
-              echo "🚫 Conservando (PR abierto #$PR_NUMBER)"
+            if [ -n "$OPEN_PRS" ]; then
+              echo "🚫 Conservando (PR abierto $OPEN_PRS)"
               KEPT=$((KEPT + 1))
-            elif [ "$LAST_COMMIT_EPOCH" -lt "$LIMIT_DATE" ]; then
-              echo "🗑️ Eliminando (sin actividad > $DAYS_OLD días: $LAST_COMMIT_DATE)"
-              DELETE_BRANCH=true
+            elif [ "$LAST_COMMIT_EPOCH" -ge "$LIMIT_DATE" ]; then
+              echo "✅ Conservando (actividad reciente)"
+              KEPT=$((KEPT + 1))
+            elif [ "$DRY_RUN" = "true" ]; then
+              echo "🔍 [DRY-RUN] Se eliminaría: $BRANCH_NAME"
+              DELETED=$((DELETED + 1))
+              DELETED_LIST+="- \`$BRANCH_NAME\` ($DAYS_INACTIVE días)"$'\n'
+            elif git push origin --delete "$BRANCH_NAME"; then
+              echo "🗑️ Rama $BRANCH_NAME eliminada"
+              DELETED=$((DELETED + 1))
+              DELETED_LIST+="- \`$BRANCH_NAME\` ($DAYS_INACTIVE días)"$'\n'
             else
-              echo "✅ Conservando (último commit reciente: $LAST_COMMIT_DATE)"
-              KEPT=$((KEPT + 1))
+              echo "::warning::No se pudo eliminar $BRANCH_NAME (¿rama protegida o permisos?)"
+              FAILED=$((FAILED + 1))
+              FAILED_LIST+="- \`$BRANCH_NAME\`"$'\n'
             fi
 
-            if [ "$DELETE_BRANCH" = true ]; then
-              if [ "$DRY_RUN" = "true" ]; then
-                echo "🔍 [DRY-RUN] Se eliminaría: $BRANCH_NAME"
-                DELETED=$((DELETED + 1))
-              else
-                echo "🧹 Eliminando rama remota origin/$BRANCH_NAME..."
-                if git push origin --delete "$BRANCH_NAME" 2>&1; then
-                  echo "✅ Rama $BRANCH_NAME eliminada exitosamente"
-                  DELETED=$((DELETED + 1))
-                else
-                  echo "⚠️ Error al eliminar $BRANCH_NAME - intentando con GitHub CLI..."
-                  if gh api -X DELETE "repos/$GH_REPO/git/refs/heads/$BRANCH_NAME" 2>&1; then
-                    echo "✅ Rama $BRANCH_NAME eliminada con GitHub CLI"
-                    DELETED=$((DELETED + 1))
-                  else
-                    echo "❌ No se pudo eliminar $BRANCH_NAME con ningún método"
-                  fi
-                fi
-              fi
-            fi
-
-            FOUND=1
             echo "::endgroup::"
           done
-          
-          echo "🔍 Procesamiento completado. FOUND=$FOUND"
+
+          if [ "$DRY_RUN" = "true" ]; then
+            DELETED_LABEL="Ramas que se eliminarían"
+          else
+            DELETED_LABEL="Ramas eliminadas"
+          fi
 
           echo ""
-          echo "📊 RESUMEN FINAL:"
-          echo "=================="
-          if [ "$DRY_RUN" = "true" ]; then
-            echo "🔍 Modo: DRY-RUN (simulación)"
-            echo "🟢 Ramas que se eliminarían: $DELETED"
-          else
-            echo "🔍 Modo: PRODUCCIÓN"
-            echo "🟢 Ramas eliminadas: $DELETED"
-          fi
-          echo "✅ Ramas conservadas: $KEPT"
-          echo "📈 Total analizadas: $((DELETED + KEPT))"
+          echo "📊 RESUMEN FINAL ($MODE)"
+          echo "   $DELETED_LABEL: $DELETED"
+          echo "   Ramas conservadas: $KEPT"
+          echo "   Errores al eliminar: $FAILED"
+          echo "   Total analizadas: ${#BRANCHES[@]}"
 
-          if [ "$FOUND" -eq 0 ]; then
-            echo "✅ No se encontraron ramas JIRA para analizar."
-          fi
-          
-          # Verificar que las ramas se eliminaron correctamente (solo en modo producción)
-          if [ "$DELETED" -gt 0 ] && [ "$DRY_RUN" = "false" ]; then
+          {
+            echo "## 🧹 JIRA Branch Cleanup — $MODE"
             echo ""
-            echo "🔄 Verificando eliminación de ramas..."
-            git fetch --all --prune
-            echo "✅ Verificación completada"
+            echo "Ramas sin commits desde **$LIMIT_HUMAN** ($DAYS_OLD días)."
+            echo ""
+            echo "| Resultado | Cantidad |"
+            echo "|---|---|"
+            echo "| $DELETED_LABEL | $DELETED |"
+            echo "| Conservadas | $KEPT |"
+            echo "| Errores | $FAILED |"
+            echo "| Total analizadas | ${#BRANCHES[@]} |"
+            if [ -n "$DELETED_LIST" ]; then
+              echo ""
+              echo "### $DELETED_LABEL"
+              printf '%s' "$DELETED_LIST"
+            fi
+            if [ -n "$FAILED_LIST" ]; then
+              echo ""
+              echo "### Errores"
+              printf '%s' "$FAILED_LIST"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "$FAILED" -gt 0 ]; then
+            echo "::error::$FAILED rama(s) no se pudieron eliminar"
+            exit 1
           fi
